@@ -75,7 +75,8 @@ public struct NettopParser: Sendable {
 /// Per-app network traffic for this Mac, without root, by running `nettop`.
 ///
 /// nettop block-buffers when its stdout is a pipe, so it is run on a pseudo-terminal to get
-/// one block per interval (docs/decisions/0004-local-traffic-via-nettop.md).
+/// one block per interval (docs/decisions/0004-local-traffic-via-nettop.md). It runs under
+/// `GuardedChild`, so it dies with this process even on a crash or `kill -9`.
 ///
 /// Emits streams:
 /// - `net.total.bytesPerSec`
@@ -83,7 +84,7 @@ public struct NettopParser: Sendable {
 public final class NettopSource: SignalSource, @unchecked Sendable {
     public let name = "nettop"
     public let interval: Int
-    private var process: Process?
+    private var child: GuardedChild?
     private var master: FileHandle?
     private let lock = NSLock()
 
@@ -95,14 +96,11 @@ public final class NettopSource: SignalSource, @unchecked Sendable {
         guard openpty(&masterFD, &slaveFD, nil, nil, nil) == 0 else {
             throw SourceError.failed("openpty: \(String(cString: strerror(errno)))")
         }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
-        p.arguments = ["-P", "-d", "-L", "0", "-s", String(interval), "-J", "bytes_in,bytes_out", "-x"]
         let slave = FileHandle(fileDescriptor: slaveFD, closeOnDealloc: true)
-        p.standardOutput = slave
-        p.standardError = slave
-        p.standardInput = FileHandle.nullDevice
-        try p.run()
+        let child = try GuardedChild(
+            executable: "/usr/bin/nettop",
+            arguments: ["-P", "-d", "-L", "0", "-s", String(interval), "-J", "bytes_in,bytes_out", "-x"],
+            output: slave)
         try? slave.close() // the child holds its own copy
 
         let master = FileHandle(fileDescriptor: masterFD, closeOnDealloc: true)
@@ -117,7 +115,7 @@ public final class NettopSource: SignalSource, @unchecked Sendable {
             if !samples.isEmpty { emit(samples) }
         }
         lock.withLock {
-            process = p
+            self.child = child
             self.master = master
         }
     }
@@ -125,10 +123,63 @@ public final class NettopSource: SignalSource, @unchecked Sendable {
     public func stop() {
         lock.withLock {
             master?.readabilityHandler = nil
-            if process?.isRunning == true { process?.terminate() }
-            process = nil
+            child?.stop()
+            child = nil
             master = nil
         }
+    }
+}
+
+/// A child process that cannot outlive this one.
+///
+/// `Process.terminate()` only runs if we get to call it. If the app crashes, is force-quit or
+/// is stopped in the debugger, the child is reparented to launchd and keeps running. A child
+/// whose controlling terminal was the pty would get SIGHUP instead, but setting that up needs
+/// `TIOCSCTTY` between fork and exec, which `posix_spawn` can't do.
+///
+/// So the child runs under a small `/bin/sh` watchdog whose stdin is a pipe that only this
+/// process writes to. The kernel closes our end however we exit, the watchdog's `read` then
+/// sees EOF, and it kills the child. `stop()` does the same thing on purpose.
+final class GuardedChild: @unchecked Sendable {
+    /// `$@` is the command. In a non-interactive shell a background job's stdin is /dev/null
+    /// unless set explicitly, so the watcher is given the lifeline on fd 3.
+    static let watchdog = """
+        "$@" </dev/null &
+        child=$!
+        trap 'kill $child 2>/dev/null' HUP INT TERM
+        exec 3<&0
+        (read -r _ <&3; kill $child 2>/dev/null) </dev/null >/dev/null 2>&1 &
+        watcher=$!
+        wait $child
+        kill $watcher 2>/dev/null
+        """
+
+    private let process = Process()
+    private let lifeline = Pipe()
+
+    /// Starts `executable` with stdout and stderr on `output`.
+    init(executable: String, arguments: [String], output: FileHandle) throws {
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", Self.watchdog, "guarded", executable] + arguments
+        process.standardOutput = output
+        process.standardError = output
+        process.standardInput = lifeline
+        try process.run()
+        try? lifeline.fileHandleForReading.close() // only the watchdog may hold the read end
+    }
+
+    /// The watchdog shell's pid.
+    var processIdentifier: Int32 { process.processIdentifier }
+
+    /// Kills the child and its watchdog.
+    func stop() {
+        releaseLifeline()
+        if process.isRunning { process.terminate() }
+    }
+
+    /// Closes our end of the lifeline, which is what the kernel does when this process dies.
+    func releaseLifeline() {
+        try? lifeline.fileHandleForWriting.close()
     }
 }
 
