@@ -96,6 +96,8 @@ public final class NettopSource: SignalSource, @unchecked Sendable {
         guard openpty(&masterFD, &slaveFD, nil, nil, nil) == 0 else {
             throw SourceError.failed("openpty: \(String(cString: strerror(errno)))")
         }
+        // Both ends are owned straight away, so they are closed if starting the child throws.
+        let master = FileHandle(fileDescriptor: masterFD, closeOnDealloc: true)
         let slave = FileHandle(fileDescriptor: slaveFD, closeOnDealloc: true)
         let child = try GuardedChild(
             executable: "/usr/bin/nettop",
@@ -103,7 +105,6 @@ public final class NettopSource: SignalSource, @unchecked Sendable {
             output: slave)
         try? slave.close() // the child holds its own copy
 
-        let master = FileHandle(fileDescriptor: masterFD, closeOnDealloc: true)
         let state = ReaderState(interval: Double(interval))
         master.readabilityHandler = { handle in
             let data = handle.availableData
@@ -140,19 +141,28 @@ public final class NettopSource: SignalSource, @unchecked Sendable {
 /// So the child runs under a small `/bin/sh` watchdog whose stdin is a pipe that only this
 /// process writes to. The kernel closes our end however we exit, the watchdog's `read` then
 /// sees EOF, and it kills the child. `stop()` does the same thing on purpose.
+///
+/// Closing the lifeline is the *only* way the child is stopped. A signal sent to the shell
+/// could arrive before the script has started the watcher, and would then kill the shell
+/// alone, orphaning the child. EOF can't be missed: the watcher sees it however late it
+/// starts reading.
 final class GuardedChild: @unchecked Sendable {
     /// `$@` is the command. In a non-interactive shell a background job's stdin is /dev/null
-    /// unless set explicitly, so the watcher is given the lifeline on fd 3.
+    /// unless set explicitly, so the watcher is given the lifeline on fd 3. The child is
+    /// killed from one place only, and only while it is still running, so a reaped pid that
+    /// has since been reused is not signalled.
     static let watchdog = """
         "$@" </dev/null &
         child=$!
-        trap 'kill $child 2>/dev/null' HUP INT TERM
         exec 3<&0
-        (read -r _ <&3; kill $child 2>/dev/null) </dev/null >/dev/null 2>&1 &
+        (read -r _ <&3; kill -0 $child 2>/dev/null && kill $child) </dev/null >/dev/null 2>&1 &
         watcher=$!
         wait $child
         kill $watcher 2>/dev/null
         """
+
+    /// How long `stop()` waits for the child and watchdog to exit.
+    static let stopTimeout: TimeInterval = 2
 
     private let process = Process()
     private let lifeline = Pipe()
@@ -171,10 +181,13 @@ final class GuardedChild: @unchecked Sendable {
     /// The watchdog shell's pid.
     var processIdentifier: Int32 { process.processIdentifier }
 
-    /// Kills the child and its watchdog.
+    /// Kills the child and its watchdog, and waits (up to `stopTimeout`) for them to exit, so
+    /// a quick stop and restart never has two children running. The watchdog exits as soon
+    /// as the child does; a child that ignores SIGTERM would outlast the wait.
     func stop() {
         releaseLifeline()
-        if process.isRunning { process.terminate() }
+        let deadline = Date().addingTimeInterval(Self.stopTimeout)
+        while process.isRunning, Date() < deadline { usleep(10_000) }
     }
 
     /// Closes our end of the lifeline, which is what the kernel does when this process dies.
